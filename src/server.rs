@@ -1,0 +1,92 @@
+use std::net::SocketAddr;
+
+use axum::{
+    routing::{get, post},
+    Router,
+};
+use tokio::net::TcpListener;
+use axum::http::HeaderValue;
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::{handlers, state::AppState};
+
+pub struct Server {
+    router: Router,
+}
+
+impl Server {
+    pub fn new(state: AppState) -> Self {
+        // In dev the Vite proxy makes requests same-origin, so CORS only matters when the
+        // frontend is served from elsewhere. Set CLIENT_ORIGIN to restrict it.
+        let cors = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+        let cors = match std::env::var("CLIENT_ORIGIN").ok().and_then(|o| o.parse::<HeaderValue>().ok()) {
+            Some(origin) => cors.allow_origin(origin),
+            None => cors.allow_origin(Any),
+        };
+
+        let api = Router::new()
+            .route("/auth/signup", post(handlers::signup))
+            .route("/auth/login", post(handlers::login))
+            .route("/auth/logout", post(handlers::logout))
+            .route("/auth/me", get(handlers::me))
+            .route("/auth/otp/send", post(handlers::send_otp))
+            .route("/auth/otp/verify", post(handlers::verify_otp));
+
+        let router = Router::new()
+            .route("/health", get(handlers::health))
+            .nest("/api", api)
+            .with_state(state)
+            .layer(cors);
+
+        Self { router }
+    }
+
+    pub async fn run(self, addr: &SocketAddr) {
+        let listener = TcpListener::bind(addr)
+            .await
+            .expect("failed to bind server address");
+
+        // 0.0.0.0 isn't browsable, so show localhost in that case
+        let shown = if addr.ip().is_unspecified() {
+            format!("localhost:{}", addr.port())
+        } else {
+            addr.to_string()
+        };
+        println!("listening on http://{shown} (API under /api)");
+
+        axum::serve(
+            listener,
+            self.router
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("server failed");
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    println!("shutdown signal received, draining connections");
+}
