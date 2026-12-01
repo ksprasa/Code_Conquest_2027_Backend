@@ -1,3 +1,10 @@
 /target
 .env
 /app.db*
+
+.env.*
+!.env.example
+*.log
+.DS_Store
+.vscode/
+.idea/
