@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use tokio::net::TcpListener;
@@ -30,7 +30,10 @@ impl Server {
             .route("/auth/logout", post(handlers::logout))
             .route("/auth/me", get(handlers::me))
             .route("/auth/otp/send", post(handlers::send_otp))
-            .route("/auth/otp/verify", post(handlers::verify_otp));
+            .route("/auth/otp/verify", post(handlers::verify_otp))
+            .route("/teams/me", get(handlers::my_team))
+            .route("/teams/me/members", post(handlers::invite_member))
+            .route("/teams/me/members/{email}", delete(handlers::remove_member));
 
         let router = Router::new()
             .route("/health", get(handlers::health))

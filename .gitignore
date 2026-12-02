@@ -8,3 +8,16 @@
 .DS_Store
 .vscode/
 .idea/
+
+# any other SQLite databases (tests, copies)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# editor swap files, OS junk
+*.swp
+*~
+Thumbs.db

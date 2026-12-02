@@ -5,7 +5,7 @@ use sqlx::{
     SqlitePool,
 };
 
-use crate::models::User;
+use crate::models::{TeamMemberRow, TeamRow, User};
 
 /// Wrong guesses allowed per code (the correct guess counts as one too).
 pub const MAX_OTP_ATTEMPTS: i64 = 5;
@@ -34,22 +34,189 @@ pub async fn connect(db_url: &str) -> Result<SqlitePool, Box<dyn std::error::Err
 
 // ---------- users ----------
 
-pub async fn insert_user(
+/// A teammate as stored: (name, normalized mail).
+pub struct NewMember<'a> {
+    pub name: &'a str,
+    pub mail: &'a str,
+}
+
+/// Create the user, their team (with them as captain) and the teammates, all or nothing.
+pub async fn insert_user_with_team(
     pool: &SqlitePool,
     name: &str,
     mail: &str,
     display_name: &str,
     password_hash: &str,
+    team_name: &str,
+    teammates: &[NewMember<'_>],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO users (name, mail, display_name, password_hash) VALUES (?, ?, ?, ?)")
-        .bind(name)
-        .bind(mail)
-        .bind(display_name)
-        .bind(password_hash)
-        .execute(pool)
+    let mut tx = pool.begin().await?;
+
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (name, mail, display_name, password_hash) VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(mail)
+    .bind(display_name)
+    .bind(password_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let team_id: i64 =
+        sqlx::query_scalar("INSERT INTO teams (name, captain_id) VALUES (?, ?) RETURNING id")
+            .bind(team_name)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let captain_name = if display_name.is_empty() { name } else { display_name };
+    let captain = std::iter::once((captain_name, mail, "captain"));
+    let rest = teammates.iter().map(|m| (m.name, m.mail, "member"));
+    for (position, (member_name, member_mail, role)) in captain.chain(rest).enumerate() {
+        sqlx::query(
+            "INSERT INTO team_members (team_id, name, mail, role, position) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(team_id)
+        .bind(member_name)
+        .bind(member_mail)
+        .bind(role)
+        .bind(position as i64)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    }
+
+    tx.commit().await
 }
+
+// ---------- teams ----------
+
+/// The team this user captains, if any.
+pub async fn find_team_by_captain(
+    pool: &SqlitePool,
+    user_id: i64,
+) -> Result<Option<TeamRow>, sqlx::Error> {
+    sqlx::query_as::<_, TeamRow>(
+        "SELECT id, name, invites_sent, strftime('%Y-%m-%dT%H:%M:%SZ', created_at, 'unixepoch') AS created_at \
+         FROM teams WHERE captain_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn team_members(pool: &SqlitePool, team_id: i64) -> Result<Vec<TeamMemberRow>, sqlx::Error> {
+    sqlx::query_as::<_, TeamMemberRow>(
+        "SELECT name, mail, role, invited_at FROM team_members WHERE team_id = ? ORDER BY position",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Add a teammate, but only while the team has fewer than `max_members`.
+/// One statement, so two parallel invites can't both squeeze past the limit.
+pub async fn add_member(
+    pool: &SqlitePool,
+    team_id: i64,
+    name: &str,
+    mail: &str,
+    max_members: i64,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "INSERT INTO team_members (team_id, name, mail, role, position)
+         SELECT ?, ?, ?, 'member', COALESCE(MAX(position), 0) + 1
+         FROM team_members WHERE team_id = ?
+         HAVING COUNT(*) < ?",
+    )
+    .bind(team_id)
+    .bind(name)
+    .bind(mail)
+    .bind(team_id)
+    .bind(max_members)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub enum RemoveMember {
+    Removed,
+    NotFound,
+    TooFew,
+}
+
+/// Remove a teammate (never the captain), but only if at least `min_members` remain.
+pub async fn remove_member(
+    pool: &SqlitePool,
+    team_id: i64,
+    mail: &str,
+    min_members: i64,
+) -> Result<RemoveMember, sqlx::Error> {
+    let res = sqlx::query(
+        "DELETE FROM team_members
+         WHERE team_id = ? AND mail = ? AND role = 'member'
+           AND (SELECT COUNT(*) FROM team_members WHERE team_id = ?) > ?",
+    )
+    .bind(team_id)
+    .bind(mail)
+    .bind(team_id)
+    .bind(min_members)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() == 1 {
+        return Ok(RemoveMember::Removed);
+    }
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM team_members WHERE team_id = ? AND mail = ? AND role = 'member'",
+    )
+    .bind(team_id)
+    .bind(mail)
+    .fetch_optional(pool)
+    .await?;
+    Ok(if exists.is_some() { RemoveMember::TooFew } else { RemoveMember::NotFound })
+}
+
+/// Mark every not-yet-invited teammate as invited and return them, so the caller
+/// mails each exactly once. All or nothing: if that would take the team past
+/// `max_invites` emails in total, nobody is marked and the list is empty.
+pub async fn claim_pending_invites(
+    pool: &SqlitePool,
+    team_id: i64,
+    now: i64,
+    max_invites: i64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let pending: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE team_members SET invited_at = ?
+         WHERE team_id = ? AND role = 'member' AND invited_at IS NULL
+         RETURNING name, mail",
+    )
+    .bind(now)
+    .bind(team_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if pending.is_empty() {
+        tx.rollback().await?;
+        return Ok(pending);
+    }
+    let within_cap = sqlx::query(
+        "UPDATE teams SET invites_sent = invites_sent + ?1 WHERE id = ?2 AND invites_sent + ?1 <= ?3",
+    )
+    .bind(pending.len() as i64)
+    .bind(team_id)
+    .bind(max_invites)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !within_cap {
+        tx.rollback().await?;
+        return Ok(Vec::new());
+    }
+    tx.commit().await?;
+    Ok(pending)
+}
+
+// ---------- users (lookups) ----------
 
 pub async fn find_user_by_name(pool: &SqlitePool, name: &str) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as::<_, User>(

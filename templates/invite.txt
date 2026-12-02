@@ -1,0 +1,6 @@
+Hi {{name}},
+
+{{captain}} has added you to the team "{{team}}" for {{app_name}}.
+
+{{captain}} is the team captain and manages the team's account, including bot submissions.
+If you don't know {{captain}} or don't want to be on this team, ask them to remove you, or reply to this email.

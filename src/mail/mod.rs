@@ -42,6 +42,26 @@ impl Mailer {
         expiry_minutes: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mail = template::otp_mail(&self.app_name, to_name, code, expiry_minutes);
+        self.send(to_mail, mail).await
+    }
+
+    /// Tells a teammate they've been put on a team.
+    pub async fn send_invite(
+        &self,
+        to_mail: &str,
+        to_name: &str,
+        captain: &str,
+        team: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mail = template::invite_mail(&self.app_name, to_name, captain, team);
+        self.send(to_mail, mail).await
+    }
+
+    async fn send(
+        &self,
+        to_mail: &str,
+        mail: template::RenderedMail,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let msg = Message::builder()
             .from(self.from.clone())
             .to(to_mail.parse()?)
