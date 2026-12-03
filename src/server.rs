@@ -27,6 +27,7 @@ impl Server {
 
         let api = Router::new()
             .route("/auth/signup", post(handlers::signup))
+            .route("/auth/join", post(handlers::join))
             .route("/auth/login", post(handlers::login))
             .route("/auth/logout", post(handlers::logout))
             .route("/auth/me", get(handlers::me))

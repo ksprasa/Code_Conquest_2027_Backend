@@ -100,21 +100,75 @@ pub async fn insert_user_with_team(
 
 // ---------- teams ----------
 
+const TEAM_COLUMNS: &str = concat!(
+    "teams.id, teams.name, teams.captain_id, teams.invites_sent, ",
+    // teams is the only table in these joins with a created_at column
+    iso_created_at!()
+);
+
 /// The team this user captains, if any.
 pub async fn find_team_by_captain(pool: &PgPool, user_id: i64) -> Result<Option<TeamRow>, sqlx::Error> {
-    sqlx::query_as::<_, TeamRow>(concat!(
-        "SELECT id, name, invites_sent, ",
-        iso_created_at!(),
-        " FROM teams WHERE captain_id = $1"
+    sqlx::query_as::<_, TeamRow>(&format!("SELECT {TEAM_COLUMNS} FROM teams WHERE captain_id = $1"))
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The team this email is on, as captain or teammate.
+pub async fn find_team_by_member_mail(pool: &PgPool, mail: &str) -> Result<Option<TeamRow>, sqlx::Error> {
+    sqlx::query_as::<_, TeamRow>(&format!(
+        "SELECT {TEAM_COLUMNS} FROM teams JOIN team_members m ON m.team_id = teams.id WHERE m.mail = $1"
     ))
-    .bind(user_id)
+    .bind(mail)
     .fetch_optional(pool)
     .await
 }
 
+/// The name a teammate was invited under, if this email is a teammate (not a captain)
+/// whose invite email has gone out. Only they may create a teammate account.
+pub async fn find_invited_member(pool: &PgPool, mail: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM team_members WHERE mail = $1 AND role = 'member' AND invited_at IS NOT NULL",
+    )
+    .bind(mail)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Create an unverified account for an invited teammate (no team row: they're already
+/// in `team_members`). If an unverified account already exists for this email (an
+/// earlier attempt, or someone squatting the address), it is replaced, since nobody has
+/// proven they own the address yet. Verified accounts are never touched.
+/// Returns `false` if the email already has a verified account.
+pub async fn upsert_member_user(
+    pool: &PgPool,
+    name: &str,
+    mail: &str,
+    display_name: &str,
+    password_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "INSERT INTO users (name, mail, display_name, password_hash) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (mail) DO UPDATE SET
+             name = EXCLUDED.name,
+             display_name = EXCLUDED.display_name,
+             password_hash = EXCLUDED.password_hash
+         WHERE users.verified = FALSE",
+    )
+    .bind(name)
+    .bind(mail)
+    .bind(display_name)
+    .bind(password_hash)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 pub async fn team_members(pool: &PgPool, team_id: i64) -> Result<Vec<TeamMemberRow>, sqlx::Error> {
     sqlx::query_as::<_, TeamMemberRow>(
-        "SELECT name, mail, role, invited_at FROM team_members WHERE team_id = $1 ORDER BY position",
+        "SELECT m.name, m.mail, m.role, m.invited_at,
+                EXISTS(SELECT 1 FROM users u WHERE u.mail = m.mail AND u.verified) AS joined
+         FROM team_members m WHERE m.team_id = $1 ORDER BY m.position",
     )
     .bind(team_id)
     .fetch_all(pool)

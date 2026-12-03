@@ -43,8 +43,22 @@ pub fn otp_mail(app_name: &str, name: &str, code: &str, expiry_minutes: u64) -> 
     }
 }
 
-pub fn invite_mail(app_name: &str, name: &str, captain: &str, team: &str) -> RenderedMail {
-    let vars = [("app_name", app_name), ("name", name), ("captain", captain), ("team", team)];
+pub fn invite_mail(
+    app_name: &str,
+    name: &str,
+    email: &str,
+    captain: &str,
+    team: &str,
+    join_url: &str,
+) -> RenderedMail {
+    let vars = [
+        ("app_name", app_name),
+        ("name", name),
+        ("email", email),
+        ("captain", captain),
+        ("team", team),
+        ("join_url", join_url),
+    ];
     RenderedMail {
         subject: format!("You've been added to team {team} for {app_name}"),
         html: render(INVITE_HTML, &vars, true),
@@ -58,7 +72,7 @@ mod tests {
 
     #[test]
     fn fills_every_placeholder_and_escapes() {
-        let m = otp_mail("Harbor", "<b>Al</b>", "123456", 5);
+        let m = otp_mail("Code Conquest", "<b>Al</b>", "123456", 5);
         assert!(m.html.contains("123456") && m.html.contains("&lt;b&gt;Al"));
         assert!(!m.html.contains("{{") && !m.text.contains("{{"));
         assert!(m.text.contains("5 minutes"));
@@ -66,8 +80,10 @@ mod tests {
 
     #[test]
     fn invite_fills_every_placeholder_and_escapes() {
-        let m = invite_mail("Harbor", "Bob", "<i>Al</i>", "Byte Me");
+        let m = invite_mail("Code Conquest", "Bob", "bob@x.org", "<i>Al</i>", "Byte Me", "https://x/join?email=bob%40x.org");
         assert!(m.html.contains("Byte Me") && m.html.contains("&lt;i&gt;Al"));
+        assert!(m.html.contains("https://x/join?email=bob%40x.org") && m.text.contains("bob@x.org"));
+        assert!(!m.text.contains("reply"));
         assert!(!m.html.contains("{{") && !m.text.contains("{{"));
         assert!(m.subject.contains("Byte Me"));
     }

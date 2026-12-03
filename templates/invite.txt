@@ -1,6 +1,13 @@
 Hi {{name}},
 
-{{captain}} has added you to the team "{{team}}" for {{app_name}}.
+{{captain}} has added you to the team "{{team}}" for {{app_name}}, Shaastra's bot programming contest.
 
-{{captain}} is the team captain and manages the team's account, including bot submissions.
-If you don't know {{captain}} or don't want to be on this team, ask them to remove you, or reply to this email.
+Create your {{app_name}} account to sign in and see your team:
+{{join_url}}
+
+Sign up with this email address ({{email}}) so we can link you to your team.
+
+If you don't know {{captain}} or don't want to be on this team, ask them to remove you, or contact the {{app_name}} organisers.
+
+-- 
+{{app_name}} · Shaastra

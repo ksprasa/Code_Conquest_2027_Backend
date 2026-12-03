@@ -3,4 +3,7 @@ Hi {{name}},
 Your {{app_name}} verification code is: {{otp}}
 
 It expires in {{expiry_minutes}} minutes. Never share it with anyone.
-If you didn't request this, you can safely ignore this email.
+If you didn't request this, you can safely ignore this email. Need help? Contact the {{app_name}} organisers.
+
+-- 
+{{app_name}} · Shaastra

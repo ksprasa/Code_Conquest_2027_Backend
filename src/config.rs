@@ -26,6 +26,8 @@ pub struct MailConfig {
     pub password: String,
     pub from_address: String,
     pub from_name: String,
+    /// Public site URL, used for links in emails (e.g. the teammate join page).
+    pub site_url: String,
 }
 
 /// Feature switches and admin access, read from optional env vars.
@@ -85,6 +87,13 @@ impl ServerConfig {
             password: required("SMTP_PASSWORD")?,
             from_address: required("MAIL_FROM")?,
             from_name: env::var("MAIL_FROM_NAME").unwrap_or_else(|_| "Code Conquest".to_string()),
+            site_url: env::var("CLIENT_ORIGIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://code-conquest.shaastra.org".to_string())
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
         };
 
         let submissions_open = env::var("SUBMISSIONS_OPEN")
