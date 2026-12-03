@@ -449,39 +449,69 @@ pub struct NewSubmission<'a> {
     pub content: &'a [u8],
 }
 
-/// Store a submission unless the team already has `max` of them. The team's first
-/// upload becomes active automatically. `None` means the cap was hit.
+pub struct UploadLimits {
+    pub max_per_hour: i64,
+    /// Newest submissions kept per team; older non-active ones are deleted.
+    pub keep: i64,
+    pub now: i64,
+}
+
+pub enum InsertSubmission {
+    Stored(Box<SubmissionRow>),
+    RateLimited,
+}
+
+/// Store a submission unless the team already uploaded `max_per_hour` in the last hour,
+/// then prune the team's oldest non-active submissions beyond `keep`. The team's first
+/// upload becomes active automatically.
 pub async fn insert_submission(
     pool: &PgPool,
     team_id: i64,
     s: &NewSubmission<'_>,
-    max: i64,
-) -> Result<Option<SubmissionRow>, sqlx::Error> {
+    limits: &UploadLimits,
+) -> Result<InsertSubmission, sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock_team(&mut tx, team_id).await?;
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM submissions WHERE team_id = $1")
+    let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM submissions WHERE team_id = $1 AND created_at > $2")
+        .bind(team_id)
+        .bind(limits.now - 3600)
+        .fetch_one(&mut *tx)
+        .await?;
+    if recent >= limits.max_per_hour {
+        return Ok(InsertSubmission::RateLimited);
+    }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM submissions WHERE team_id = $1")
         .bind(team_id)
         .fetch_one(&mut *tx)
         .await?;
-    if count >= max {
-        return Ok(None);
-    }
 
     let row = sqlx::query_as(&format!(
-        "INSERT INTO submissions (team_id, file_name, language, notes, content, is_active)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING {SUBMISSION_COLS}"
+        "INSERT INTO submissions (team_id, file_name, language, notes, content, is_active, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {SUBMISSION_COLS}"
     ))
     .bind(team_id)
     .bind(s.file_name)
     .bind(s.language)
     .bind(s.notes)
     .bind(s.content)
-    .bind(count == 0)
+    .bind(total == 0)
+    .bind(limits.now)
     .fetch_one(&mut *tx)
     .await?;
+
+    sqlx::query(
+        "DELETE FROM submissions
+         WHERE team_id = $1 AND NOT is_active
+           AND id NOT IN (SELECT id FROM submissions WHERE team_id = $1 ORDER BY id DESC LIMIT $2)",
+    )
+    .bind(team_id)
+    .bind(limits.keep)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
-    Ok(Some(row))
+    Ok(InsertSubmission::Stored(Box::new(row)))
 }
 
 /// Make `id` the team's active submission. False if it isn't theirs.

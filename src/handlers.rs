@@ -415,10 +415,16 @@ pub async fn logout() -> StatusCode {
 
 // ---------- submissions ----------
 
-/// Largest accepted source file.
-pub const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
-/// Stored submissions per team (active one included).
-const MAX_SUBMISSIONS_PER_TEAM: i64 = 10;
+/// Largest accepted upload: a zip of the bot folder.
+pub const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
+/// Total size of the files inside the zip once unzipped (read from the zip's own listing;
+/// nothing is ever decompressed here, so a zip bomb can't hurt the server).
+const MAX_UNZIPPED_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 50;
+/// Uploads one team may make per hour.
+const MAX_UPLOADS_PER_HOUR: i64 = 6;
+/// Newest submissions kept per team; older ones (never the active one) are pruned.
+const KEEP_SUBMISSIONS_PER_TEAM: i64 = 20;
 const MAX_NOTES_LEN: usize = 500;
 
 fn require_submissions_open(st: &AppState) -> Result<(), ApiError> {
@@ -439,13 +445,55 @@ fn clean_file_name(raw: &str) -> Option<String> {
     ok.then(|| base.to_owned())
 }
 
-fn extension_matches(language: &str, file_name: &str) -> bool {
-    let lower = file_name.to_lowercase();
-    match language {
-        "Python" => lower.ends_with(".py"),
-        "C++" => lower.ends_with(".cpp") || lower.ends_with(".cc") || lower.ends_with(".cxx"),
-        _ => false,
+/// Check that `bytes` is a sane zip of a bot: a real zip, not too many or too large files,
+/// no unsafe paths, nothing encrypted, and a `bot.cmd` at the top (or inside one top folder).
+pub fn validate_zip(bytes: &[u8]) -> Result<(), ApiError> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(ApiError::BadRequest("that isn't a zip file"));
     }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| ApiError::BadRequest("couldn't read the zip file (is it corrupted?)"))?;
+    if zip.len() == 0 {
+        return Err(ApiError::BadRequest("the zip is empty"));
+    }
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(ApiError::BadRequest("too many files in the zip (50 max)"));
+    }
+    let mut total: u64 = 0;
+    let mut has_bot_cmd = false;
+    for i in 0..zip.len() {
+        // by_index_raw reads only the entry's header: no decompression, no password needed
+        let f = zip
+            .by_index_raw(i)
+            .map_err(|_| ApiError::BadRequest("couldn't read the zip file (is it corrupted?)"))?;
+        let name = f.name().to_owned();
+        if f.encrypted() {
+            return Err(ApiError::BadRequest("password-protected zips aren't allowed"));
+        }
+        if name.starts_with('/') || name.contains('\\') || name.split('/').any(|c| c == "..") {
+            return Err(ApiError::BadRequest("the zip contains an unsafe file path"));
+        }
+        if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(ApiError::BadRequest("symbolic links aren't allowed in the zip"));
+        }
+        total = total.saturating_add(f.size());
+        if f.is_dir() {
+            continue;
+        }
+        let parts: Vec<&str> = name.split('/').filter(|c| !c.is_empty()).collect();
+        if parts.last() == Some(&"bot.cmd") && parts.len() <= 2 {
+            has_bot_cmd = true;
+        }
+    }
+    if total > MAX_UNZIPPED_BYTES {
+        return Err(ApiError::BadRequest("the files are too big once unzipped (2 MB max)"));
+    }
+    if !has_bot_cmd {
+        return Err(ApiError::BadRequest(
+            "the zip needs a bot.cmd file (at the top level, or inside one folder)",
+        ));
+    }
+    Ok(())
 }
 
 /// GET /api/submissions — the team's own submissions, newest first.
@@ -459,7 +507,7 @@ pub async fn list_submissions(
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
-/// POST /api/submissions — multipart: `file`, `language` ("Python" | "C++"), optional `notes`.
+/// POST /api/submissions — multipart: `file` (a .zip of the bot folder), `language` ("Python" | "C++"), optional `notes`.
 pub async fn upload_submission(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -475,7 +523,7 @@ pub async fn upload_submission(
     while let Some(field) = form
         .next_field()
         .await
-        .map_err(|_| ApiError::BadRequest("invalid upload (file may be over 256 KB)"))?
+        .map_err(|_| ApiError::BadRequest("invalid upload (the file may be over 1 MB)"))?
     {
         let name = field.name().unwrap_or("").to_owned();
         match name.as_str() {
@@ -484,7 +532,7 @@ pub async fn upload_submission(
                 let bytes = field
                     .bytes()
                     .await
-                    .map_err(|_| ApiError::BadRequest("invalid upload (file may be over 256 KB)"))?;
+                    .map_err(|_| ApiError::BadRequest("invalid upload (the file may be over 1 MB)"))?;
                 file = Some((file_name, bytes.to_vec()));
             }
             "language" => language = field.text().await.map_err(|_| ApiError::BadRequest("invalid language"))?,
@@ -501,26 +549,31 @@ pub async fn upload_submission(
     if !matches!(language.as_str(), "Python" | "C++") {
         return Err(ApiError::BadRequest("language must be Python or C++"));
     }
-    if !extension_matches(&language, &file_name) {
-        return Err(ApiError::BadRequest("file extension doesn't match the language (.py or .cpp)"));
+    if !file_name.to_lowercase().ends_with(".zip") {
+        return Err(ApiError::BadRequest("upload your bot as a .zip file"));
     }
     if bytes.is_empty() {
         return Err(ApiError::BadRequest("file is empty"));
     }
     if bytes.len() > MAX_SUBMISSION_BYTES {
-        return Err(ApiError::BadRequest("file is too large (256 KB max)"));
+        return Err(ApiError::BadRequest("file is too large (1 MB max)"));
     }
-    if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
-        return Err(ApiError::BadRequest("submit a plain-text source file, not a binary"));
-    }
+    validate_zip(&bytes)?;
     if notes.chars().count() > MAX_NOTES_LEN {
         return Err(ApiError::BadRequest("notes are too long (500 characters max)"));
     }
 
     let new = db::NewSubmission { file_name: &file_name, language: &language, notes: &notes, content: &bytes };
-    match db::insert_submission(&st.pool, team.id, &new, MAX_SUBMISSIONS_PER_TEAM).await? {
-        Some(row) => Ok((StatusCode::CREATED, Json(row.into()))),
-        None => Err(ApiError::Conflict("submission limit reached (10); contact the organisers")),
+    let limits = db::UploadLimits {
+        max_per_hour: MAX_UPLOADS_PER_HOUR,
+        keep: KEEP_SUBMISSIONS_PER_TEAM,
+        now: auth::now_secs(),
+    };
+    match db::insert_submission(&st.pool, team.id, &new, &limits).await? {
+        db::InsertSubmission::Stored(row) => Ok((StatusCode::CREATED, Json((*row).into()))),
+        db::InsertSubmission::RateLimited => Err(ApiError::TooManyRequests(
+            "upload limit reached (6 per hour): try again in a while",
+        )),
     }
 }
 
@@ -538,6 +591,11 @@ pub async fn activate_submission(
     } else {
         Err(ApiError::NotFound("no such submission"))
     }
+}
+
+/// GET /api/status — public switches the frontend needs.
+pub async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "submissionsOpen": st.features.submissions_open }))
 }
 
 // ---------- leaderboard ----------
@@ -605,7 +663,7 @@ pub async fn admin_download_submission(
         .ok_or(ApiError::NotFound("no such submission"))?;
     Ok((
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::CONTENT_TYPE, "application/zip".to_string()),
             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
         ],
         bytes,
@@ -651,5 +709,45 @@ pub async fn admin_post_leaderboard(
             "unknown team name(s), nothing changed: {}",
             unknown.join(", ")
         ))),
+    }
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::{validate_zip, MAX_UNZIPPED_BYTES};
+    use std::io::Write;
+
+    fn make(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in files {
+                w.start_file(*name, opts).unwrap();
+                w.write_all(data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn accepts_a_bot() {
+        assert!(validate_zip(&make(&[("bot.cmd", b"python3 bot.py\n"), ("bot.py", b"print(1)")])).is_ok());
+        assert!(validate_zip(&make(&[("mybot/bot.cmd", b"./bot\n"), ("mybot/bot.cpp", b"int main(){}")])).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_zips() {
+        assert!(validate_zip(b"not a zip").is_err());
+        assert!(validate_zip(&make(&[("bot.py", b"x")])).is_err(), "no bot.cmd");
+        assert!(validate_zip(&make(&[("a/b/bot.cmd", b"x")])).is_err(), "bot.cmd too deep");
+        assert!(validate_zip(&make(&[("bot.cmd", b"x"), ("../evil", b"x")])).is_err(), "path traversal");
+        assert!(validate_zip(&make(&[("bot.cmd", b"x"), ("/abs", b"x")])).is_err(), "absolute path");
+        let big = vec![b'a'; MAX_UNZIPPED_BYTES as usize + 1];
+        assert!(validate_zip(&make(&[("bot.cmd", b"x"), ("big.bin", &big)])).is_err(), "too big unzipped");
+        let many: Vec<(String, &[u8])> = (0..51).map(|i| (format!("f{i}"), &b"x"[..])).collect();
+        let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        assert!(validate_zip(&make(&refs)).is_err(), "too many files");
     }
 }

@@ -60,8 +60,8 @@ Matches are run offline by the organisers; the judge/runner is not part of this 
 
 ## Limits & rules
 
-Single `.py` or `.cpp` UTF-8 source file, 256 KB max, 10 stored per team, one active
-(the first upload is activated automatically).
+One `.zip` of the bot folder (needs `bot.cmd`), 1 MB max, 2 MB unzipped, 50 files, 6 uploads/team/hour,
+newest 20 kept per team, one active (the first upload is activated automatically).
 
 ## Database access
 

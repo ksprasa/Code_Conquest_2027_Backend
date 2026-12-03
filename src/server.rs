@@ -45,6 +45,7 @@ impl Server {
             )
             .route("/submissions/{id}/activate", post(handlers::activate_submission))
             .route("/leaderboard", get(handlers::leaderboard))
+            .route("/status", get(handlers::status))
             .route("/admin/submissions", get(handlers::admin_list_submissions))
             .route("/admin/submissions/{id}/file", get(handlers::admin_download_submission))
             .route("/admin/submissions/{id}/status", post(handlers::admin_set_status))

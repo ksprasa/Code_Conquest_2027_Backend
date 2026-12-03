@@ -31,7 +31,8 @@ cargo test
 | DELETE | `/api/teams/me/members/{email}` | bearer | `team`; 409 if it would leave fewer than 2 members, 403 for teammates (captain only) |
 
 | GET | `/api/submissions` | bearer | your team's submissions, newest first |
-| POST | `/api/submissions` | multipart `file`, `language` (`Python`/`C++`), `notes?` + bearer | 201 submission. **403 until `SUBMISSIONS_OPEN=true`** |
+| POST | `/api/submissions` | multipart `file` (.zip), `language` (`Python`/`C++`), `notes?` + bearer | 201 submission; 400 bad zip; 429 over 6/hour. **403 until `SUBMISSIONS_OPEN=true`** |
+| GET | `/api/status` | – | `{ submissionsOpen }` |
 | POST | `/api/submissions/{id}/activate` | bearer | 204; also locked by `SUBMISSIONS_OPEN` |
 | GET | `/api/leaderboard` | – | public list of `{ rank, teamId, teamName, elo, wins, losses, trend }` |
 
@@ -39,7 +40,7 @@ cargo test
 
 ## Submissions & leaderboard (manual workflow)
 
-Teams upload a single `.py` or `.cpp` source file (UTF-8 text, 256 KB max, 10 stored per team, one active; the first upload is active automatically). Files live in Postgres. Uploading is **locked** until `SUBMISSIONS_OPEN=true`. Matches are run offline by the organisers, who then post the standings.
+Teams upload their bot as one `.zip` (the bot folder; it must contain `bot.cmd` at the top or inside one folder). Limits: 1 MB zip, 2 MB unzipped, 50 files, no encrypted zips, symlinks or `..` paths, 6 uploads per team per hour; the newest 20 are kept per team (the active one is never pruned); the first upload is active automatically. Only the zip's file listing is read, nothing is unzipped on the server. Files live in Postgres for now (Spaces later). Uploading is **locked** until `SUBMISSIONS_OPEN=true`. Matches are run offline by the organisers, who then post the standings.
 
 Admin routes need `Authorization: Bearer $ADMIN_TOKEN` (and are disabled, returning 404, while `ADMIN_TOKEN` is unset):
 
