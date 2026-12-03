@@ -178,10 +178,7 @@ pub async fn signup(
 
     // argon2 is deliberately slow, keep it off the async worker threads
     let password = body.password;
-    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+    let hash = st.hash_password(password).await?;
 
     let members: Vec<db::NewMember> = teammates
         .iter()
@@ -231,10 +228,7 @@ pub async fn join(
     let display_name = if display_name.is_empty() { invited_name } else { display_name };
 
     let password = body.password;
-    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+    let hash = st.hash_password(password).await?;
 
     if !db::upsert_member_user(&st.pool, &name, &mail, &display_name, &hash).await? {
         return Err(ApiError::Conflict("you already have an account: log in instead"));
@@ -264,9 +258,7 @@ pub async fn login(
 
     let password = body.password;
     let hash = user.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&password, &hash))
-        .await
-        .map_err(internal)?;
+    let ok = st.verify_password(password, hash).await?;
     if !ok {
         return Err(ApiError::Unauthorized("invalid credentials"));
     }
