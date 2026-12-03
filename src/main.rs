@@ -11,7 +11,7 @@ async fn main() {
 
     let mailer = Mailer::new(&config.mail).expect("invalid mail configuration");
 
-    let state = AppState::new(pool, config.auth.clone(), mailer);
+    let state = AppState::new(pool, config.auth.clone(), mailer, config.features.clone());
 
     Server::new(state).run(&config.connection.addr).await;
 }

@@ -2,9 +2,9 @@
 //! so the frontend's `api/client.ts` can call them directly.
 
 use axum::{
-    extract::{Path, State},
-    http::HeaderMap,
-    http::StatusCode,
+    extract::{Multipart, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 
@@ -13,8 +13,9 @@ use crate::{
     db::{self, OtpCheck},
     error::{internal, ApiError},
     models::{
-        AuthResponse, LoginBody, MessageResponse, OtpSendBody, OtpVerifyBody, PublicTeam,
-        PublicUser, SignupBody, TeamRow, TeammateBody, User,
+        AdminSubmission, AuthResponse, LeaderboardEntry, LeaderboardInput, LoginBody,
+        MessageResponse, OtpSendBody, OtpVerifyBody, PublicSubmission, PublicTeam, PublicUser,
+        SignupBody, StatusBody, TeamRow, TeammateBody, User,
     },
     state::AppState,
 };
@@ -291,7 +292,9 @@ async fn current_team(st: &AppState, user: &User) -> Result<TeamRow, ApiError> {
 
 async fn team_response(st: &AppState, team: TeamRow) -> Result<Json<PublicTeam>, ApiError> {
     let members = db::team_members(&st.pool, team.id).await?;
-    Ok(Json(PublicTeam::new(team, members)))
+    let standing = db::team_standing(&st.pool, team.id).await?;
+    let active = db::active_submission_id(&st.pool, team.id).await?;
+    Ok(Json(PublicTeam::new(team, members, standing, active)))
 }
 
 /// GET /api/teams/me — the signed-in user's team.
@@ -357,4 +360,245 @@ pub async fn remove_member(
 /// POST /api/auth/logout — sessions are stateless JWTs, so the client just drops its token.
 pub async fn logout() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+// ---------- submissions ----------
+
+/// Largest accepted source file.
+pub const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
+/// Stored submissions per team (active one included).
+const MAX_SUBMISSIONS_PER_TEAM: i64 = 10;
+const MAX_NOTES_LEN: usize = 500;
+
+fn require_submissions_open(st: &AppState) -> Result<(), ApiError> {
+    if st.features.submissions_open {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("submissions open with prelims"))
+    }
+}
+
+/// Keep only the final path component and plain filename characters.
+fn clean_file_name(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let ok = !base.is_empty()
+        && base.len() <= 100
+        && !base.starts_with('.')
+        && base.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    ok.then(|| base.to_owned())
+}
+
+fn extension_matches(language: &str, file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    match language {
+        "Python" => lower.ends_with(".py"),
+        "C++" => lower.ends_with(".cpp") || lower.ends_with(".cc") || lower.ends_with(".cxx"),
+        _ => false,
+    }
+}
+
+/// GET /api/submissions — the team's own submissions, newest first.
+pub async fn list_submissions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PublicSubmission>>, ApiError> {
+    let user = current_user(&st, &headers).await?;
+    let team = current_team(&st, &user).await?;
+    let rows = db::list_submissions(&st.pool, team.id).await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+/// POST /api/submissions — multipart: `file`, `language` ("Python" | "C++"), optional `notes`.
+pub async fn upload_submission(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    mut form: Multipart,
+) -> Result<(StatusCode, Json<PublicSubmission>), ApiError> {
+    require_submissions_open(&st)?;
+    let user = current_user(&st, &headers).await?;
+    let team = current_team(&st, &user).await?;
+
+    let mut file: Option<(String, Vec<u8>)> = None;
+    let mut language = String::new();
+    let mut notes = String::new();
+    while let Some(field) = form
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid upload (file may be over 256 KB)"))?
+    {
+        let name = field.name().unwrap_or("").to_owned();
+        match name.as_str() {
+            "file" => {
+                let file_name = field.file_name().unwrap_or("").to_owned();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| ApiError::BadRequest("invalid upload (file may be over 256 KB)"))?;
+                file = Some((file_name, bytes.to_vec()));
+            }
+            "language" => language = field.text().await.map_err(|_| ApiError::BadRequest("invalid language"))?,
+            "notes" => notes = field.text().await.map_err(|_| ApiError::BadRequest("invalid notes"))?,
+            _ => {}
+        }
+    }
+
+    let (raw_name, bytes) = file.ok_or(ApiError::BadRequest("missing file"))?;
+    let language = language.trim().to_owned();
+    let notes = notes.trim().to_owned();
+    let file_name = clean_file_name(&raw_name)
+        .ok_or(ApiError::BadRequest("invalid file name (letters, digits, . _ - + only)"))?;
+    if !matches!(language.as_str(), "Python" | "C++") {
+        return Err(ApiError::BadRequest("language must be Python or C++"));
+    }
+    if !extension_matches(&language, &file_name) {
+        return Err(ApiError::BadRequest("file extension doesn't match the language (.py or .cpp)"));
+    }
+    if bytes.is_empty() {
+        return Err(ApiError::BadRequest("file is empty"));
+    }
+    if bytes.len() > MAX_SUBMISSION_BYTES {
+        return Err(ApiError::BadRequest("file is too large (256 KB max)"));
+    }
+    if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
+        return Err(ApiError::BadRequest("submit a plain-text source file, not a binary"));
+    }
+    if notes.chars().count() > MAX_NOTES_LEN {
+        return Err(ApiError::BadRequest("notes are too long (500 characters max)"));
+    }
+
+    let new = db::NewSubmission { file_name: &file_name, language: &language, notes: &notes, content: &bytes };
+    match db::insert_submission(&st.pool, team.id, &new, MAX_SUBMISSIONS_PER_TEAM).await? {
+        Some(row) => Ok((StatusCode::CREATED, Json(row.into()))),
+        None => Err(ApiError::Conflict("submission limit reached (10); contact the organisers")),
+    }
+}
+
+/// POST /api/submissions/{id}/activate
+pub async fn activate_submission(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    require_submissions_open(&st)?;
+    let user = current_user(&st, &headers).await?;
+    let team = current_team(&st, &user).await?;
+    if db::activate_submission(&st.pool, team.id, id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("no such submission"))
+    }
+}
+
+// ---------- leaderboard ----------
+
+/// GET /api/leaderboard — public; whatever the organisers last posted.
+pub async fn leaderboard(State(st): State<AppState>) -> Result<Json<Vec<LeaderboardEntry>>, ApiError> {
+    Ok(Json(db::leaderboard(&st.pool).await?))
+}
+
+// ---------- admin (ADMIN_TOKEN) ----------
+
+/// Constant-time-ish comparison so the token can't be guessed byte by byte.
+fn tokens_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
+}
+
+fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let expected = st
+        .features
+        .admin_token
+        .as_deref()
+        .ok_or(ApiError::NotFound("not found"))?; // disabled: look like it doesn't exist
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if tokens_equal(given.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthorized("invalid admin token"))
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct AdminListQuery {
+    /// `?all=true` lists every stored submission, not just each team's active one.
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// GET /api/admin/submissions — each team's active submission (metadata).
+pub async fn admin_list_submissions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminListQuery>,
+) -> Result<Json<Vec<AdminSubmission>>, ApiError> {
+    require_admin(&st, &headers)?;
+    Ok(Json(db::admin_submissions(&st.pool, q.all).await?))
+}
+
+/// GET /api/admin/submissions/{id}/file — the raw source file.
+pub async fn admin_download_submission(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    require_admin(&st, &headers)?;
+    let (file_name, bytes) = db::submission_file(&st.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound("no such submission"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// POST /api/admin/submissions/{id}/status — body `{ "status": "ready" }`.
+pub async fn admin_set_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<StatusBody>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&st, &headers)?;
+    if !matches!(body.status.as_str(), "queued" | "compiling" | "ready" | "failed") {
+        return Err(ApiError::BadRequest("status must be queued, compiling, ready or failed"));
+    }
+    if db::set_submission_status(&st.pool, id, &body.status).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("no such submission"))
+    }
+}
+
+/// POST /api/admin/leaderboard — body is a JSON array
+/// `[{ "teamName", "elo", "wins", "losses", "trend" }]`. Replaces the whole leaderboard.
+pub async fn admin_post_leaderboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(rows): Json<Vec<LeaderboardInput>>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    require_admin(&st, &headers)?;
+    let mut seen = std::collections::HashSet::new();
+    for r in &rows {
+        if !seen.insert(r.team_name.trim().to_lowercase()) {
+            return Err(ApiError::BadRequestOwned(format!("duplicate team in list: {}", r.team_name)));
+        }
+    }
+    match db::replace_leaderboard(&st.pool, &rows).await? {
+        Ok(n) => Ok(Json(MessageResponse::new(format!("leaderboard updated: {n} teams")))),
+        Err(unknown) => Err(ApiError::BadRequestOwned(format!(
+            "unknown team name(s), nothing changed: {}",
+            unknown.join(", ")
+        ))),
+    }
 }

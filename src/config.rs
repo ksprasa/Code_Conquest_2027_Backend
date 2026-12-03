@@ -28,8 +28,18 @@ pub struct MailConfig {
     pub from_name: String,
 }
 
+/// Feature switches and admin access, read from optional env vars.
+#[derive(Clone)]
+pub struct FeatureConfig {
+    /// `SUBMISSIONS_OPEN=true` lets teams upload/activate bots. Off by default.
+    pub submissions_open: bool,
+    /// `ADMIN_TOKEN` (16+ chars) enables /api/admin/*. Unset = admin routes disabled.
+    pub admin_token: Option<String>,
+}
+
 pub struct ServerConfig {
     pub connection: ConnectionConfig,
+    pub features: FeatureConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub db_url :String,
@@ -77,8 +87,19 @@ impl ServerConfig {
             from_name: env::var("MAIL_FROM_NAME").unwrap_or_else(|_| "Code Conquest".to_string()),
         };
 
+        let submissions_open = env::var("SUBMISSIONS_OPEN")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+        let admin_token = env::var("ADMIN_TOKEN").ok().filter(|t| !t.trim().is_empty());
+        if let Some(t) = &admin_token {
+            if t.len() < 16 {
+                return Err("ADMIN_TOKEN must be at least 16 characters".to_string());
+            }
+        }
+
         Ok(ServerConfig {
             connection: ConnectionConfig { host, port, addr },
+            features: FeatureConfig { submissions_open, admin_token },
             auth: AuthConfig {
                 jwt_secret,
                 otp_expiry,

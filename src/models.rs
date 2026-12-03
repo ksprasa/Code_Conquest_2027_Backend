@@ -11,7 +11,7 @@ pub struct User {
     pub display_name: String,
     pub password_hash: String,
     pub verified: bool,
-    /// ISO-8601 UTC, formatted by SQLite.
+    /// ISO-8601 UTC, formatted by the database.
     pub created_at: String,
 }
 
@@ -128,6 +128,8 @@ pub struct PublicTeam {
     pub rank: Option<i64>,
     pub wins: i64,
     pub losses: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_submission_id: Option<String>,
     pub created_at: String,
 }
 
@@ -142,7 +144,12 @@ pub struct PublicTeamMember {
 }
 
 impl PublicTeam {
-    pub fn new(team: TeamRow, members: Vec<TeamMemberRow>) -> Self {
+    pub fn new(
+        team: TeamRow,
+        members: Vec<TeamMemberRow>,
+        standing: Option<StandingRow>,
+        active_submission_id: Option<i64>,
+    ) -> Self {
         Self {
             id: team.id.to_string(),
             name: team.name,
@@ -155,10 +162,11 @@ impl PublicTeam {
                     role: m.role,
                 })
                 .collect(),
-            elo: STARTING_ELO,
-            rank: None,
-            wins: 0,
-            losses: 0,
+            elo: standing.as_ref().map_or(STARTING_ELO, |s| s.elo),
+            rank: standing.as_ref().map(|s| s.rank),
+            wins: standing.as_ref().map_or(0, |s| s.wins),
+            losses: standing.as_ref().map_or(0, |s| s.losses),
+            active_submission_id: active_submission_id.map(|id| id.to_string()),
             created_at: team.created_at,
         }
     }
@@ -172,4 +180,102 @@ pub struct AuthResponse {
     pub user: PublicUser,
     pub token: String,
     pub expires_in: u64,
+}
+
+// ---------- submissions & leaderboard ----------
+
+#[derive(Debug, FromRow)]
+pub struct SubmissionRow {
+    pub id: i64,
+    pub team_id: i64,
+    pub file_name: String,
+    pub language: String,
+    pub notes: String,
+    pub status: String,
+    pub is_active: bool,
+    /// ISO-8601 UTC, formatted by the database.
+    pub created_at: String,
+}
+
+/// Matches `Submission` in frontend/src/api/types.ts.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSubmission {
+    pub id: String,
+    pub team_id: String,
+    pub file_name: String,
+    pub language: String,
+    pub notes: String,
+    pub status: String,
+    pub uploaded_at: String,
+    pub is_active: bool,
+}
+
+impl From<SubmissionRow> for PublicSubmission {
+    fn from(s: SubmissionRow) -> Self {
+        Self {
+            id: s.id.to_string(),
+            team_id: s.team_id.to_string(),
+            file_name: s.file_name,
+            language: s.language,
+            notes: s.notes,
+            status: s.status,
+            uploaded_at: s.created_at,
+            is_active: s.is_active,
+        }
+    }
+}
+
+/// Admin export row: an active submission plus who it belongs to.
+#[derive(Debug, FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSubmission {
+    pub id: i64,
+    pub team_id: i64,
+    pub team_name: String,
+    pub file_name: String,
+    pub language: String,
+    pub status: String,
+    pub is_active: bool,
+    pub uploaded_at: String,
+}
+
+#[derive(Debug, FromRow)]
+pub struct StandingRow {
+    pub rank: i64,
+    pub elo: i64,
+    pub wins: i64,
+    pub losses: i64,
+}
+
+/// Matches `LeaderboardEntry` in frontend/src/api/types.ts.
+#[derive(Debug, FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardEntry {
+    pub rank: i64,
+    pub team_id: String,
+    pub team_name: String,
+    pub elo: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub trend: i64,
+}
+
+/// One row of `POST /api/admin/leaderboard`. Rank is derived from `elo` (highest first).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardInput {
+    pub team_name: String,
+    pub elo: i64,
+    #[serde(default)]
+    pub wins: i64,
+    #[serde(default)]
+    pub losses: i64,
+    #[serde(default)]
+    pub trend: i64,
+}
+
+#[derive(Deserialize)]
+pub struct StatusBody {
+    pub status: String,
 }

@@ -1,17 +1,21 @@
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
-use crate::{config::AuthConfig, mail::Mailer};
+use crate::{
+    config::{AuthConfig, FeatureConfig},
+    mail::Mailer,
+};
 
 /// Shared application state, cloned cheaply into every handler.
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: SqlitePool,
+    pub pool: PgPool,
     pub auth: AuthConfig,
     pub mailer: Mailer,
+    pub features: FeatureConfig,
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, auth: AuthConfig, mailer: Mailer) -> Self {
-        Self { pool, auth, mailer }
+    pub fn new(pool: PgPool, auth: AuthConfig, mailer: Mailer, features: FeatureConfig) -> Self {
+        Self { pool, auth, mailer, features }
     }
 }

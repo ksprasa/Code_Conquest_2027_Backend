@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{delete, get, post},
     Router,
 };
@@ -33,7 +34,20 @@ impl Server {
             .route("/auth/otp/verify", post(handlers::verify_otp))
             .route("/teams/me", get(handlers::my_team))
             .route("/teams/me/members", post(handlers::invite_member))
-            .route("/teams/me/members/{email}", delete(handlers::remove_member));
+            .route("/teams/me/members/{email}", delete(handlers::remove_member))
+            .route("/submissions", get(handlers::list_submissions))
+            .route(
+                "/submissions",
+                post(handlers::upload_submission)
+                    // a little over the file cap, for the multipart envelope
+                    .layer(DefaultBodyLimit::max(handlers::MAX_SUBMISSION_BYTES + 16 * 1024)),
+            )
+            .route("/submissions/{id}/activate", post(handlers::activate_submission))
+            .route("/leaderboard", get(handlers::leaderboard))
+            .route("/admin/submissions", get(handlers::admin_list_submissions))
+            .route("/admin/submissions/{id}/file", get(handlers::admin_download_submission))
+            .route("/admin/submissions/{id}/status", post(handlers::admin_set_status))
+            .route("/admin/leaderboard", post(handlers::admin_post_leaderboard));
 
         let router = Router::new()
             .route("/health", get(handlers::health))

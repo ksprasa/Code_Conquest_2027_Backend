@@ -1,6 +1,6 @@
 # Code Conquest backend
 
-Rust server (axum + sqlx/SQLite). Right now it handles **accounts and team registration**: signup (which registers the team), email verification by one-time code, login, and JWT sessions. Everything else the frontend ([Code_Conquest_2027_Frontend](https://github.com/ksprasa/Code_Conquest_2027_Frontend)) shows is still mock data.
+Rust server (axum + sqlx/Postgres). Right now it handles **accounts and team registration**: signup (which registers the team), email verification by one-time code, login, and JWT sessions. Everything else the frontend ([Code_Conquest_2027_Frontend](https://github.com/ksprasa/Code_Conquest_2027_Frontend)) shows is still mock data.
 
 ## Run
 
@@ -12,7 +12,7 @@ cargo run              # http://127.0.0.1:4000, API under /api
 cargo test
 ```
 
-The SQLite file (`DATABASE_URL`, default `app.db`) is created on first run and migrations in `migrations/` apply automatically.
+`DATABASE_URL` points at a Postgres database (production uses Neon; locally any Postgres works). Migrations in `migrations/` apply automatically on startup.
 
 ## Routes
 
@@ -29,7 +29,39 @@ The SQLite file (`DATABASE_URL`, default `app.db`) is created on first run and m
 | POST | `/api/teams/me/members` | `{ name, email }` + bearer | 201 `team`; adds the teammate and emails an invite. 409 if full, 429 if out of invite emails |
 | DELETE | `/api/teams/me/members/{email}` | bearer | `team`; 409 if it would leave fewer than 2 members |
 
+| GET | `/api/submissions` | bearer | your team's submissions, newest first |
+| POST | `/api/submissions` | multipart `file`, `language` (`Python`/`C++`), `notes?` + bearer | 201 submission. **403 until `SUBMISSIONS_OPEN=true`** |
+| POST | `/api/submissions/{id}/activate` | bearer | 204; also locked by `SUBMISSIONS_OPEN` |
+| GET | `/api/leaderboard` | – | public list of `{ rank, teamId, teamName, elo, wins, losses, trend }` |
+
 `user` is `{ id, username, email, displayName, teamId?, createdAt }`. `team` is `{ id, name, members: [{ name, email, role, invited? }], elo, rank, wins, losses, createdAt }` (`role` is `captain` or `member`; `invited` says whether a teammate's invite email went out; `rank` is `null` until matches are played). Errors are `{ ok: false, error: "<message>" }`.
+
+## Submissions & leaderboard (manual workflow)
+
+Teams upload a single `.py` or `.cpp` source file (UTF-8 text, 256 KB max, 10 stored per team, one active; the first upload is active automatically). Files live in Postgres. Uploading is **locked** until `SUBMISSIONS_OPEN=true`. Matches are run offline by the organisers, who then post the standings.
+
+Admin routes need `Authorization: Bearer $ADMIN_TOKEN` (and are disabled, returning 404, while `ADMIN_TOKEN` is unset):
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/api/admin/submissions[?all=true]` | each team's active submission (metadata: id, team, file, language, status); `all=true` lists every stored one |
+| GET | `/api/admin/submissions/{id}/file` | the raw source file |
+| POST | `/api/admin/submissions/{id}/status` | `{ "status": "queued" \| "compiling" \| "ready" \| "failed" }` |
+| POST | `/api/admin/leaderboard` | `[{ "teamName", "elo", "wins", "losses", "trend" }]`: **replaces** the whole leaderboard; rank is by `elo`; rejects (changing nothing) if a team name is unknown |
+
+```bash
+# pull every team's active bot into ./subs/<team>-<file>
+mkdir -p subs
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" $API/api/admin/submissions |
+  jq -r '.[] | "\(.id)\t\(.teamName | gsub("[^A-Za-z0-9_-]";"_"))-\(.fileName)"' |
+  while IFS=$'\t' read -r id name; do
+    curl -s -H "Authorization: Bearer $ADMIN_TOKEN" $API/api/admin/submissions/$id/file -o "subs/$name"
+  done
+
+# post results
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d @standings.json $API/api/admin/leaderboard
+```
 
 ## Rules worth knowing
 
@@ -38,7 +70,7 @@ The SQLite file (`DATABASE_URL`, default `app.db`) is created on first run and m
 - Invites: teammates get an email saying they're on the team. Teammates listed at signup are emailed only after the captain verifies, so unverified signups can't mail strangers. A team can trigger at most 6 invite emails in total (`MAX_INVITES_PER_TEAM` in `handlers.rs`). Failed sends are printed as `failed to send invite mail to ...`.
 - Codes: 6 digits, valid for `OTP_EXPIRY` seconds, 5 tries per code (checked atomically, so parallel guesses can't get extra tries). Requesting a new code replaces the old one, but at most one code per email per 60 seconds (`OTP_RESEND_COOLDOWN_SECS` in `db.rs`); requests inside the cooldown are silently ignored.
 - Codes are only sent to unverified accounts. A valid code signs you in, so sending them to verified accounts would turn them into a password bypass.
-- SQLite runs in WAL mode with a 10 s busy timeout, so concurrent requests queue rather than failing with "database is locked".
+- Team-size checks (add/remove teammate, invite cap) lock the team row first, so parallel requests can't slip past the limits.
 - Mail is sent in the background. A failed send doesn't fail the request; it's printed as `failed to send otp mail to ...` in the server output.
 - Mail goes out from `MAIL_FROM` with display name `MAIL_FROM_NAME`. With Gmail, `MAIL_FROM` must match `SMTP_USERNAME` and `SMTP_PASSWORD` must be an app password.
 
