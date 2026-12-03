@@ -40,7 +40,7 @@ cargo test
 
 ## Submissions & leaderboard (manual workflow)
 
-Teams upload their bot as one `.zip` (the bot folder; it must contain `bot.cmd` at the top or inside one folder). Limits: 1 MB zip, 2 MB unzipped, 50 files, no encrypted zips, symlinks or `..` paths, 6 uploads per team per hour; the newest 20 are kept per team (the active one is never pruned); the first upload is active automatically. Only the zip's file listing is read, nothing is unzipped on the server. Files live in Postgres for now (Spaces later). Uploading is **locked** until `SUBMISSIONS_OPEN=true`. Matches are run offline by the organisers, who then post the standings.
+Teams upload their bot as one `.zip` (the bot folder; it must contain `bot.cmd` at the top or inside one folder). Limits: 1 MB zip, 2 MB unzipped, 50 files, no encrypted zips, symlinks or `..` paths, 6 uploads per team per hour; the newest 20 are kept per team (the active one is never pruned); the first upload is active automatically. The server validates the zip by reading its listing and decompressing it into nowhere (at most 2 MB, so a zip that lies about its size is rejected); it never writes files. Stored and deflate zips only. Files live in Postgres for now (Spaces later). Uploading is **locked** until `SUBMISSIONS_OPEN=true`. Matches are run offline by the organisers, who then post the standings.
 
 Admin routes need `Authorization: Bearer $ADMIN_TOKEN` (and are disabled, returning 404, while `ADMIN_TOKEN` is unset):
 

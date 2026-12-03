@@ -435,8 +435,9 @@ pub async fn logout() -> StatusCode {
 
 /// Largest accepted upload: a zip of the bot folder.
 pub const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
-/// Total size of the files inside the zip once unzipped (read from the zip's own listing;
-/// nothing is ever decompressed here, so a zip bomb can't hurt the server).
+/// Total size of the files inside the zip once unzipped. Checked against the zip's headers and
+/// then by really decompressing (discarding the output, at most this many bytes), because
+/// headers can lie. Stored and deflate zips only.
 const MAX_UNZIPPED_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 50;
 /// Uploads one team may make per hour.
@@ -505,6 +506,25 @@ pub fn validate_zip(bytes: &[u8]) -> Result<(), ApiError> {
     }
     if total > MAX_UNZIPPED_BYTES {
         return Err(ApiError::BadRequest("the files are too big once unzipped (2 MB max)"));
+    }
+    // The sizes above come from the zip's own headers, which a crafted zip can lie about.
+    // So also decompress it, reading at most MAX_UNZIPPED_BYTES + 1 bytes in total: the work
+    // and memory are bounded (nothing is kept), and a zip that really expands past the cap,
+    // is corrupt, or uses an unsupported compression method is rejected here.
+    let mut budget = MAX_UNZIPPED_BYTES + 1;
+    for i in 0..zip.len() {
+        let f = zip
+            .by_index(i)
+            .map_err(|_| ApiError::BadRequest("couldn't read the zip file (is it corrupted, or not deflate/stored?)"))?;
+        if f.is_dir() {
+            continue;
+        }
+        let n = std::io::copy(&mut std::io::Read::take(f, budget), &mut std::io::sink())
+            .map_err(|_| ApiError::BadRequest("couldn't read the zip file (is it corrupted?)"))?;
+        budget -= n;
+        if budget == 0 {
+            return Err(ApiError::BadRequest("the files are too big once unzipped (2 MB max)"));
+        }
     }
     if !has_bot_cmd {
         return Err(ApiError::BadRequest(
@@ -764,6 +784,25 @@ mod zip_tests {
         assert!(validate_zip(&make(&[("bot.cmd", b"x"), ("/abs", b"x")])).is_err(), "absolute path");
         let big = vec![b'a'; MAX_UNZIPPED_BYTES as usize + 1];
         assert!(validate_zip(&make(&[("bot.cmd", b"x"), ("big.bin", &big)])).is_err(), "too big unzipped");
+        // a zip whose headers lie about the size is caught by actually decompressing it
+        let mut forged = {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("bot.cmd", opts).unwrap();
+            w.write_all(b"x").unwrap();
+            w.start_file("big.bin", opts).unwrap();
+            w.write_all(&vec![0u8; 5 * 1024 * 1024]).unwrap();
+            w.finish().unwrap();
+            buf.into_inner()
+        };
+        let mut i = 0;
+        while let Some(p) = forged[i..].windows(4).position(|w| w == b"PK\x01\x02") {
+            let at = i + p + 24;
+            forged[at..at + 4].copy_from_slice(&10u32.to_le_bytes());
+            i = at;
+        }
+        assert!(validate_zip(&forged).is_err(), "forged sizes");
         let many: Vec<(String, &[u8])> = (0..51).map(|i| (format!("f{i}"), &b"x"[..])).collect();
         let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), *d)).collect();
         assert!(validate_zip(&make(&refs)).is_err(), "too many files");
