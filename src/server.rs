@@ -35,6 +35,7 @@ impl Server {
             .route("/auth/otp/verify", post(handlers::verify_otp))
             .route("/teams/me", get(handlers::my_team))
             .route("/teams/me/members", post(handlers::invite_member))
+            .route("/teams/me/membership", delete(handlers::leave_team))
             .route("/teams/me/members/{email}", delete(handlers::remove_member))
             .route("/submissions", get(handlers::list_submissions))
             .route(

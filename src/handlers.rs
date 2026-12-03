@@ -408,6 +408,24 @@ pub async fn remove_member(
     }
 }
 
+/// DELETE /api/teams/me/membership — a teammate leaves their team. Captains can't (their
+/// team would be left without anyone who can manage it); they contact the organisers.
+pub async fn leave_team(State(st): State<AppState>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    let user = current_user(&st, &headers).await?;
+    let team = current_team(&st, &user).await?;
+    if team.captain_id == user.id {
+        return Err(ApiError::Forbidden("captains can't leave their team: contact the organisers"));
+    }
+    let min_members = (MIN_TEAMMATES + 1) as i64;
+    match db::remove_member(&st.pool, team.id, &user.mail, min_members).await? {
+        db::RemoveMember::Removed => Ok(StatusCode::NO_CONTENT),
+        db::RemoveMember::NotFound => Err(ApiError::NotFound("you are not on a team")),
+        db::RemoveMember::TooFew => Err(ApiError::Conflict(
+            "leaving would leave your team with fewer than 2 members: ask your captain to add a replacement first",
+        )),
+    }
+}
+
 /// POST /api/auth/logout — sessions are stateless JWTs, so the client just drops its token.
 pub async fn logout() -> StatusCode {
     StatusCode::NO_CONTENT
