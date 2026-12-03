@@ -37,10 +37,10 @@ fn valid_username(name: &str) -> bool {
     (3..=20).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 3-24 characters, letters/digits/spaces/`_`/`-`, no leading/trailing or doubled spaces.
+/// 3-50 characters, letters/digits/spaces/`_`/`-`, no leading/trailing or doubled spaces.
 fn valid_team_name(name: &str) -> bool {
     let len = name.chars().count();
-    (3..=24).contains(&len)
+    (3..=50).contains(&len)
         && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
         && !name.starts_with(' ')
         && !name.ends_with(' ')
@@ -158,7 +158,7 @@ pub async fn signup(
     }
     if !valid_team_name(&team_name) {
         return Err(ApiError::BadRequest(
-            "team name must be 3-24 letters, digits, spaces, _ or -",
+            "team name must be 3-50 letters, digits, spaces, _ or -",
         ));
     }
     if !(MIN_TEAMMATES..=MAX_TEAMMATES).contains(&teammates.len()) {
