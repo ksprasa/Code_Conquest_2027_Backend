@@ -13,7 +13,7 @@ use crate::{
     db::{self, OtpCheck},
     error::{internal, ApiError},
     models::{
-        AuthResponse, LoginBody, MessageResponse, OtpSendBody, OtpVerifyBody, PublicTeam,
+        AuthResponse, JoinBody, LoginBody, MessageResponse, OtpSendBody, OtpVerifyBody, PublicTeam,
         PublicUser, SignupBody, TeamRow, TeammateBody, User,
     },
     state::AppState,
@@ -83,7 +83,7 @@ fn valid_mail(mail: &str) -> bool {
 }
 
 async fn public_user(st: &AppState, user: &User) -> Result<PublicUser, ApiError> {
-    let team = db::find_team_by_captain(&st.pool, user.id).await?;
+    let team = db::find_team_by_member_mail(&st.pool, &user.mail).await?;
     Ok(PublicUser::new(user, team.map(|t| t.id)))
 }
 
@@ -199,6 +199,55 @@ pub async fn signup(
     ))
 }
 
+/// POST /api/auth/join — an invited teammate creates their own login. The email must be
+/// one a captain added to their team (and whose invite went out). Creates an unverified
+/// account and mails an OTP; `/auth/otp/verify` then signs them in, as after signup.
+pub async fn join(
+    State(st): State<AppState>,
+    Json(body): Json<JoinBody>,
+) -> Result<(StatusCode, Json<MessageResponse>), ApiError> {
+    let name = body.username.trim().to_owned();
+    let mail = normalize_mail(&body.email);
+    let display_name = body.display_name.trim().to_owned();
+
+    if !valid_username(&name) {
+        return Err(ApiError::BadRequest("username must be 3-20 letters, digits or _"));
+    }
+    if !valid_mail(&mail) {
+        return Err(ApiError::BadRequest("invalid email"));
+    }
+    if display_name.chars().count() > MAX_PERSON_NAME_LEN {
+        return Err(ApiError::BadRequest("display name is too long"));
+    }
+    if body.password.len() < MIN_PASSWORD_LEN {
+        return Err(ApiError::BadRequest("password must be at least 8 characters"));
+    }
+    let Some(invited_name) = db::find_invited_member(&st.pool, &mail).await? else {
+        return Err(ApiError::NotFound(
+            "this email isn't on a team yet: ask your captain to add you, using this exact email",
+        ));
+    };
+    let display_name = if display_name.is_empty() { invited_name } else { display_name };
+
+    let password = body.password;
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+
+    if !db::upsert_member_user(&st.pool, &name, &mail, &display_name, &hash).await? {
+        return Err(ApiError::Conflict("you already have an account: log in instead"));
+    }
+    if let Some(user) = db::find_user_by_mail(&st.pool, &mail).await? {
+        start_otp(&st, user).await?;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(MessageResponse::new("account created; check your email for a verification code")),
+    ))
+}
+
 /// POST /api/auth/login — `email` may be the email or the username.
 pub async fn login(
     State(st): State<AppState>,
@@ -283,10 +332,20 @@ pub async fn me(
     Ok(Json(public_user(&st, &user).await?))
 }
 
+/// The team the signed-in user is on, as captain or teammate.
 async fn current_team(st: &AppState, user: &User) -> Result<TeamRow, ApiError> {
-    db::find_team_by_captain(&st.pool, user.id)
+    db::find_team_by_member_mail(&st.pool, &user.mail)
         .await?
         .ok_or(ApiError::NotFound("you are not on a team"))
+}
+
+/// The team the signed-in user captains; teammates can view the team but not change it.
+async fn captained_team(st: &AppState, user: &User) -> Result<TeamRow, ApiError> {
+    let team = current_team(st, user).await?;
+    if team.captain_id != user.id {
+        return Err(ApiError::Forbidden("only the team captain can change the team"));
+    }
+    Ok(team)
 }
 
 async fn team_response(st: &AppState, team: TeamRow) -> Result<Json<PublicTeam>, ApiError> {
@@ -294,7 +353,7 @@ async fn team_response(st: &AppState, team: TeamRow) -> Result<Json<PublicTeam>,
     Ok(Json(PublicTeam::new(team, members)))
 }
 
-/// GET /api/teams/me — the signed-in user's team.
+/// GET /api/teams/me — the signed-in user's team (captain or teammate).
 pub async fn my_team(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -311,7 +370,7 @@ pub async fn invite_member(
     Json(body): Json<TeammateBody>,
 ) -> Result<(StatusCode, Json<PublicTeam>), ApiError> {
     let user = current_user(&st, &headers).await?;
-    let team = current_team(&st, &user).await?;
+    let team = captained_team(&st, &user).await?;
     let name = body.name.trim();
     let mail = normalize_mail(&body.email);
     if !valid_person_name(name) {
@@ -343,7 +402,7 @@ pub async fn remove_member(
     Path(email): Path<String>,
 ) -> Result<Json<PublicTeam>, ApiError> {
     let user = current_user(&st, &headers).await?;
-    let team = current_team(&st, &user).await?;
+    let team = captained_team(&st, &user).await?;
     let min_members = (MIN_TEAMMATES + 1) as i64;
     match db::remove_member(&st.pool, team.id, &normalize_mail(&email), min_members).await? {
         db::RemoveMember::Removed => team_response(&st, team).await,

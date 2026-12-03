@@ -90,23 +90,78 @@ pub async fn insert_user_with_team(
 
 // ---------- teams ----------
 
+const TEAM_COLUMNS: &str = "teams.id, teams.name, teams.captain_id, teams.invites_sent, \
+     strftime('%Y-%m-%dT%H:%M:%SZ', teams.created_at, 'unixepoch') AS created_at";
+
 /// The team this user captains, if any.
 pub async fn find_team_by_captain(
     pool: &SqlitePool,
     user_id: i64,
 ) -> Result<Option<TeamRow>, sqlx::Error> {
-    sqlx::query_as::<_, TeamRow>(
-        "SELECT id, name, invites_sent, strftime('%Y-%m-%dT%H:%M:%SZ', created_at, 'unixepoch') AS created_at \
-         FROM teams WHERE captain_id = ?",
-    )
-    .bind(user_id)
+    sqlx::query_as::<_, TeamRow>(&format!("SELECT {TEAM_COLUMNS} FROM teams WHERE captain_id = ?"))
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The team this email is on, as captain or teammate.
+pub async fn find_team_by_member_mail(
+    pool: &SqlitePool,
+    mail: &str,
+) -> Result<Option<TeamRow>, sqlx::Error> {
+    sqlx::query_as::<_, TeamRow>(&format!(
+        "SELECT {TEAM_COLUMNS} FROM teams JOIN team_members m ON m.team_id = teams.id WHERE m.mail = ?"
+    ))
+    .bind(mail)
     .fetch_optional(pool)
     .await
 }
 
+/// The name a teammate was invited under, if this email is a teammate (not a captain)
+/// whose invite email has gone out. Only they may create a teammate account.
+pub async fn find_invited_member(pool: &SqlitePool, mail: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM team_members WHERE mail = ? AND role = 'member' AND invited_at IS NOT NULL",
+    )
+    .bind(mail)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Create an unverified account for an invited teammate (no team row: they're already
+/// in `team_members`). If an unverified account already exists for this email (an
+/// earlier attempt, or someone squatting the address), it is replaced, since nobody has
+/// proven they own the address yet. Verified accounts are never touched.
+/// Returns `false` if the email already has a verified account.
+pub async fn upsert_member_user(
+    pool: &SqlitePool,
+    name: &str,
+    mail: &str,
+    display_name: &str,
+    password_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "INSERT INTO users (name, mail, display_name, password_hash) VALUES (?, ?, ?, ?)
+         ON CONFLICT(mail) DO UPDATE SET
+             name = excluded.name,
+             display_name = excluded.display_name,
+             password_hash = excluded.password_hash
+         WHERE users.verified = 0",
+    )
+    .bind(name)
+    .bind(mail)
+    .bind(display_name)
+    .bind(password_hash)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 pub async fn team_members(pool: &SqlitePool, team_id: i64) -> Result<Vec<TeamMemberRow>, sqlx::Error> {
     sqlx::query_as::<_, TeamMemberRow>(
-        "SELECT name, mail, role, invited_at FROM team_members WHERE team_id = ? ORDER BY position",
+        "SELECT m.name, m.mail, m.role, m.invited_at,
+                EXISTS(SELECT 1 FROM users u WHERE u.mail = m.mail AND u.verified = 1) AS joined
+         FROM team_members m WHERE m.team_id = ? ORDER BY m.position",
     )
     .bind(team_id)
     .fetch_all(pool)

@@ -19,6 +19,7 @@ pub struct User {
 pub struct TeamRow {
     pub id: i64,
     pub name: String,
+    pub captain_id: i64,
     pub invites_sent: i64,
     pub created_at: String,
 }
@@ -29,6 +30,8 @@ pub struct TeamMemberRow {
     pub mail: String,
     pub role: String,
     pub invited_at: Option<i64>,
+    /// Whether this person has a verified account (captains always do once verified).
+    pub joined: bool,
 }
 
 // ---------- requests (field names match frontend/src/api/types.ts) ----------
@@ -63,6 +66,17 @@ pub struct TeammateBody {
 pub struct LoginBody {
     pub email: String,
     pub password: String,
+}
+
+/// A teammate creating their own login. `email` must be the address they were invited with.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinBody {
+    pub username: String,
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +153,9 @@ pub struct PublicTeamMember {
     /// Teammates only: whether their invite email has gone out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invited: Option<bool>,
+    /// Teammates only: whether they've created and verified their own account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined: Option<bool>,
 }
 
 impl PublicTeam {
@@ -150,6 +167,7 @@ impl PublicTeam {
                 .into_iter()
                 .map(|m| PublicTeamMember {
                     invited: (m.role == "member").then_some(m.invited_at.is_some()),
+                    joined: (m.role == "member").then_some(m.joined),
                     name: m.name,
                     email: m.mail,
                     role: m.role,

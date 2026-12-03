@@ -14,8 +14,11 @@ use crate::config::MailConfig;
 pub struct Mailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     from: Mailbox,
-    app_name: String,
+    site_url: String,
 }
+
+/// The event name used inside every email, whatever the sender's display name is.
+pub const APP_NAME: &str = "Code Conquest";
 
 impl Mailer {
     pub fn new(cfg: &MailConfig) -> Result<Self, Box<dyn std::error::Error>> {
@@ -31,7 +34,7 @@ impl Mailer {
             .build();
 
         let from = Mailbox::new(Some(cfg.from_name.clone()), cfg.from_address.parse()?);
-        Ok(Self { transport, from, app_name: cfg.from_name.clone() })
+        Ok(Self { transport, from, site_url: cfg.site_url.clone() })
     }
 
     pub async fn send_otp(
@@ -41,11 +44,12 @@ impl Mailer {
         code: &str,
         expiry_minutes: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mail = template::otp_mail(&self.app_name, to_name, code, expiry_minutes);
+        let mail = template::otp_mail(APP_NAME, to_name, code, expiry_minutes);
         self.send(to_mail, mail).await
     }
 
-    /// Tells a teammate they've been put on a team.
+    /// Tells a teammate they've been put on a team and links them to the join page,
+    /// where they create their own login.
     pub async fn send_invite(
         &self,
         to_mail: &str,
@@ -53,7 +57,8 @@ impl Mailer {
         captain: &str,
         team: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mail = template::invite_mail(&self.app_name, to_name, captain, team);
+        let join_url = format!("{}/join?email={}", self.site_url, percent_encode(to_mail));
+        let mail = template::invite_mail(APP_NAME, to_name, to_mail, captain, team, &join_url);
         self.send(to_mail, mail).await
     }
 
@@ -73,5 +78,23 @@ impl Mailer {
             )?;
         self.transport.send(msg).await?;
         Ok(())
+    }
+}
+
+/// Percent-encode everything but RFC 3986 unreserved characters (for query values).
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn percent_encodes_emails() {
+        assert_eq!(super::percent_encode("a.b+c@x.org"), "a.b%2Bc%40x.org");
     }
 }
