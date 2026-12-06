@@ -33,6 +33,8 @@ impl Server {
             .route("/auth/me", get(handlers::me))
             .route("/auth/otp/send", post(handlers::send_otp))
             .route("/auth/otp/verify", post(handlers::verify_otp))
+            .route("/auth/password/forgot", post(handlers::forgot_password))
+            .route("/auth/password/reset", post(handlers::reset_password))
             .route("/teams/me", get(handlers::my_team))
             .route("/teams/me/members", post(handlers::invite_member))
             .route("/teams/me/membership", delete(handlers::leave_team))

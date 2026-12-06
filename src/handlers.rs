@@ -14,7 +14,7 @@ use crate::{
     error::{internal, ApiError},
     models::{
         AdminSubmission, AuthResponse, JoinBody, LeaderboardEntry, LeaderboardInput, LoginBody,
-        MessageResponse, OtpSendBody, OtpVerifyBody, PublicSubmission, PublicTeam, PublicUser,
+        MessageResponse, OtpSendBody, OtpVerifyBody, ResetPasswordBody, PublicSubmission, PublicTeam, PublicUser,
         SignupBody, StatusBody, TeamRow, TeammateBody, User,
     },
     state::AppState,
@@ -106,6 +106,11 @@ async fn start_otp(st: &AppState, user: User) -> Result<(), ApiError> {
     if user.verified {
         return Ok(());
     }
+    issue_otp(st, user).await
+}
+
+/// Mail a fresh code to this account (verified or not), unless one went out moments ago.
+async fn issue_otp(st: &AppState, user: User) -> Result<(), ApiError> {
     let code = auth::generate_otp();
     let now = auth::now_secs();
     let expires_at = now + st.auth.otp_expiry.as_secs() as i64;
@@ -298,6 +303,44 @@ pub async fn verify_otp(
             if let Some(team) = db::find_team_by_captain(&st.pool, user.id).await? {
                 send_pending_invites(&st, &user, &team).await?;
             }
+            Ok(Json(issue_session(&st, &user).await?))
+        }
+        OtpCheck::Invalid => Err(ApiError::BadRequest("invalid code")),
+        OtpCheck::Expired => Err(ApiError::BadRequest("code expired, request a new one")),
+        OtpCheck::TooManyAttempts => {
+            Err(ApiError::TooManyRequests("too many attempts, request a new code"))
+        }
+    }
+}
+
+/// POST /api/auth/password/forgot — mails a reset code to any registered account.
+/// Same reply in every case so it can't be used to probe accounts.
+pub async fn forgot_password(
+    State(st): State<AppState>,
+    Json(body): Json<OtpSendBody>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let mail = normalize_mail(&body.email);
+    if let Some(user) = db::find_user_by_mail(&st.pool, &mail).await? {
+        issue_otp(&st, user).await?;
+    }
+    Ok(Json(MessageResponse::new("if the email is registered, a code has been sent")))
+}
+
+/// POST /api/auth/password/reset — code from the mail + new password; signs the user in.
+/// The code proves the inbox, so it also marks the account verified.
+pub async fn reset_password(
+    State(st): State<AppState>,
+    Json(body): Json<ResetPasswordBody>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let mail = normalize_mail(&body.email);
+    if body.password.len() < MIN_PASSWORD_LEN {
+        return Err(ApiError::BadRequest("password must be at least 8 characters"));
+    }
+    match db::verify_otp(&st.pool, &mail, body.code.trim(), auth::now_secs()).await? {
+        OtpCheck::Verified => {
+            let hash = st.hash_password(body.password).await?;
+            db::set_password_hash(&st.pool, &mail, &hash).await?;
+            let user = db::find_user_by_mail(&st.pool, &mail).await?.ok_or(ApiError::Internal)?;
             Ok(Json(issue_session(&st, &user).await?))
         }
         OtpCheck::Invalid => Err(ApiError::BadRequest("invalid code")),

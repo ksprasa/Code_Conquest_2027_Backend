@@ -310,6 +310,15 @@ pub async fn find_user_by_mail(pool: &PgPool, mail: &str) -> Result<Option<User>
     .await
 }
 
+pub async fn set_password_hash(pool: &PgPool, mail: &str, hash: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE mail = $2")
+        .bind(hash)
+        .bind(mail)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn find_user_by_id(pool: &PgPool, id: i64) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as::<_, User>(concat!(
         "SELECT id, name, mail, display_name, password_hash, verified, ",

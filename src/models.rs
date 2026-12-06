@@ -85,6 +85,13 @@ pub struct OtpSendBody {
 }
 
 #[derive(Deserialize)]
+pub struct ResetPasswordBody {
+    pub email: String,
+    pub code: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
 pub struct OtpVerifyBody {
     pub email: String,
     pub code: String,
