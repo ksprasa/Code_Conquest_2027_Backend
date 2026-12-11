@@ -138,6 +138,7 @@ pub async fn signup(
     State(st): State<AppState>,
     Json(body): Json<SignupBody>,
 ) -> Result<(StatusCode, Json<MessageResponse>), ApiError> {
+    require_registrations_open(&st)?;
     let name = body.username.trim().to_owned();
     let mail = normalize_mail(&body.email);
     let display_name = body.display_name.trim().to_owned();
@@ -209,6 +210,7 @@ pub async fn join(
     State(st): State<AppState>,
     Json(body): Json<JoinBody>,
 ) -> Result<(StatusCode, Json<MessageResponse>), ApiError> {
+    require_registrations_open(&st)?;
     let name = body.username.trim().to_owned();
     let mail = normalize_mail(&body.email);
     let display_name = body.display_name.trim().to_owned();
@@ -407,6 +409,7 @@ pub async fn invite_member(
     headers: HeaderMap,
     Json(body): Json<TeammateBody>,
 ) -> Result<(StatusCode, Json<PublicTeam>), ApiError> {
+    require_registrations_open(&st)?;
     let user = current_user(&st, &headers).await?;
     let team = captained_team(&st, &user).await?;
     let name = body.name.trim();
@@ -493,7 +496,15 @@ fn require_submissions_open(st: &AppState) -> Result<(), ApiError> {
     if st.features.submissions_open {
         Ok(())
     } else {
-        Err(ApiError::Forbidden("submissions open with prelims"))
+        Err(ApiError::Forbidden("submissions are closed"))
+    }
+}
+
+fn require_registrations_open(st: &AppState) -> Result<(), ApiError> {
+    if st.features.registrations_open {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("registrations are closed"))
     }
 }
 
@@ -676,7 +687,10 @@ pub async fn activate_submission(
 
 /// GET /api/status — public switches the frontend needs.
 pub async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "submissionsOpen": st.features.submissions_open }))
+    Json(serde_json::json!({
+        "submissionsOpen": st.features.submissions_open,
+        "registrationsOpen": st.features.registrations_open,
+    }))
 }
 
 // ---------- leaderboard ----------

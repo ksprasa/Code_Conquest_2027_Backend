@@ -35,6 +35,9 @@ pub struct MailConfig {
 pub struct FeatureConfig {
     /// `SUBMISSIONS_OPEN=true` lets teams upload/activate bots. Off by default.
     pub submissions_open: bool,
+    /// `REGISTRATIONS_OPEN=true` allows new accounts and teammate invites (signup, join,
+    /// invite). Off by default: registration is closed.
+    pub registrations_open: bool,
     /// `ADMIN_TOKEN` (16+ chars) enables /api/admin/*. Unset = admin routes disabled.
     pub admin_token: Option<String>,
 }
@@ -99,6 +102,9 @@ impl ServerConfig {
         let submissions_open = env::var("SUBMISSIONS_OPEN")
             .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
             .unwrap_or(false);
+        let registrations_open = env::var("REGISTRATIONS_OPEN")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
         let admin_token = env::var("ADMIN_TOKEN").ok().filter(|t| !t.trim().is_empty());
         if let Some(t) = &admin_token {
             if t.len() < 16 {
@@ -108,7 +114,7 @@ impl ServerConfig {
 
         Ok(ServerConfig {
             connection: ConnectionConfig { host, port, addr },
-            features: FeatureConfig { submissions_open, admin_token },
+            features: FeatureConfig { submissions_open, registrations_open, admin_token },
             auth: AuthConfig {
                 jwt_secret,
                 otp_expiry,

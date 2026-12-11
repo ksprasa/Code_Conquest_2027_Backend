@@ -22,6 +22,7 @@ No secrets live in this file. Keep real values in the DO dashboard and a passwor
 | `OTP_EXPIRY`, `SESSION_EXPIRY` | seconds |
 | `CLIENT_ORIGIN` | the site origin, for CORS |
 | `SUBMISSIONS_OPEN` | `false` = uploads locked (403). `true` = open |
+| `REGISTRATIONS_OPEN` | `false` (default) = signup, teammate join and invites are closed (403). `true` = open |
 | `ADMIN_TOKEN` | secret, 16+ chars. Enables `/api/admin/*`. Unset = those routes return 404 |
 
 **Never overwrite `JWT_SECRET` / `SMTP_PASSWORD` with placeholders** when editing the spec: DO stores
